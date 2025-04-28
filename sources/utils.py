@@ -62,8 +62,11 @@ def print_stats(total_time_visit, total_time_distance, total_time_crowd, time_le
     print(f"{prefix} POI LEN = {poi_len}")
 
 def get_weather(date_input, df_weather):
-    temp = df_weather[df_weather['date'] == date_input.strftime("%Y-%m-%d")]['temp'].values[0]
-    rain = df_weather[df_weather['date'] == date_input.strftime("%Y-%m-%d")]['rain'].values[0]
+    row = df_weather[df_weather['date'] == date_input.strftime("%Y-%m-%d")]
+    if row.empty:
+        return 0, 'no_rain'
+    temp = row['temp'].values[0]
+    rain = row['rain'].values[0]
     return int(temp)%5, rain
 
 def arp_measure(poi_list, itinerary_list):

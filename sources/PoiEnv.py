@@ -149,6 +149,8 @@ class poi_env:
         # compute walking time A -> B
         df_tmp = self.df_poi_time_travel.loc[(self.df_poi_time_travel['poi_start'] == self.state[0])]
         df_tmp = df_tmp.loc[(df_tmp['poi_dest'] == poi_dest)]
+        if df_tmp.empty:
+            return 0  # fallback if no distance data
         return int(df_tmp.to_numpy()[0][2])
 
     def time_stats(self):
