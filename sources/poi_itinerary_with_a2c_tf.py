@@ -7,11 +7,12 @@ from tensorflow.keras import layers, optimizers, Model
 from datetime import datetime, timedelta
 from PoiEnv import poi_env
 from utils import neural_poi_map
+from utils import get_weather
 
 class Actor(Model):
     def __init__(self, input_dim, output_dim):
         super(Actor, self).__init__()
-        self.fc1 = layers.Dense(64, activation='relu')
+        self.fc1 = layers.Dense(64, activation='relu', input_shape=(input_dim,))
         self.fc2 = layers.Dense(output_dim, activation='softmax')
 
     def call(self, x):
@@ -21,96 +22,110 @@ class Actor(Model):
 class Critic(Model):
     def __init__(self, input_dim):
         super(Critic, self).__init__()
-        self.fc1 = layers.Dense(64, activation='relu')
+        self.fc1 = layers.Dense(64, activation='relu', input_shape=(input_dim,))
         self.fc2 = layers.Dense(1)
 
     def call(self, x):
         x = self.fc1(x)
         return self.fc2(x)
 
-def train_a2c(env, actor, critic, optimizer_actor, optimizer_critic, poi_start, time_input, date_input, episodes=10, gamma=0.99):
-    map_from_poi_to_action, map_from_action_to_poi = neural_poi_map()
-    best_path = []
-    best_reward = -float("inf")
+def train_a2c(env, actor, critic, optimizer_actor, optimizer_critic, poi_start, time_input, date_input,temp=None, rain=None, episodes=50, gamma=0.99):
+    map_p2a, map_a2p = neural_poi_map()
+    best_path, best_reward = [], -1e9
+    # Prepare a tiny weather tensor once
+    if temp is None:
+        rain_flag = 0.0
+        weather_vec = None
+    else:
+        rain_flag = 1.0 if (rain == "rain") else 0.0
+        weather_vec = tf.convert_to_tensor([temp, rain_flag], dtype=tf.float32)  # [2]
 
-    for ep in range(episodes):
-        state = env.reset(poi_start, timedelta(hours=time_input), date_input)
+    for _ in range(episodes):
+        state: np.ndarray = env.reset(poi_start, timedelta(hours=time_input), date_input)
         done = False
-        log_probs = []
-        values = []
-        rewards = []
-        visited_poi = []
-        valid_step_count = 0
-
+        states, actions, rewards = [], [], []
+       
         while not done:
-            state_tensor = tf.convert_to_tensor([state], dtype=tf.float32)
-            probs = actor(state_tensor).numpy()[0]
-
-            valid_actions = list(env.action_space)
-            action_probs = np.array([probs[map_from_poi_to_action[a]] if a in env.action_space else 0 for a in map_from_action_to_poi.values()])
-
-            if action_probs.sum() == 0:
+            # Build augmented state = [env_state, temp, rain_flag]
+            state_t = tf.convert_to_tensor(state, dtype=tf.float32) 
+            if weather_vec is not None:
+                state_t = tf.concat([state_t, weather_vec], axis=0)
+            state_t_b = tf.expand_dims(state_t, axis=0)   
+            
+            probs = tf.squeeze(actor(state_t_b), axis=0) 
+            
+            # Vectorized mask
+            
+            valid_indices = [map_p2a[poi] for poi in env.action_space if poi in map_p2a]
+            mask = tf.scatter_nd(indices=tf.reshape(tf.constant(valid_indices, dtype=tf.int32), [-1, 1]),
+                     updates=tf.ones([len(valid_indices)], dtype=tf.float32),
+                     shape=tf.shape(probs))
+            
+            masked = probs * mask
+            total = tf.reduce_sum(masked)
+            if total <= 0:
                 break
-            action_probs /= action_probs.sum()
-
-            action_index = np.random.choice(len(action_probs), p=action_probs)
-            action = map_from_action_to_poi[action_index]
-
+            probs = masked / (total + 1e-8)
+            a_idx = tf.cast(tf.random.categorical(tf.math.log(probs[None, :]), 1)[0, 0], tf.int32)
+            action = map_a2p[int(a_idx.numpy())]
             if action not in env.action_space:
                 continue
 
-            visited_poi.append(action)
-            value = critic(state_tensor)[0, 0].numpy()
-
-            new_state, reward, done = env.step(action)
-
-            log_probs.append(np.log(action_probs[action_index] + 1e-8))
-            values.append(value)
-            rewards.append(reward)
+            new_state, r, done = env.step(action)
+            
+            # Store 1-D tensors for cleaner stacking later
+            states.append(state_t)              # keep as tensors
+            actions.append(a_idx)         # keep as tensor ints
+            rewards.append(tf.cast(r, tf.float32))
+            
             state = new_state
-            valid_step_count += 1
-
-        if valid_step_count < 2 or len(log_probs) == 0 or len(rewards) == 0:
+        if not rewards:
             continue
-
-        if sum(rewards) > best_reward:
-            best_reward = sum(rewards)
-            best_path = visited_poi.copy()
-
-        values.append(0)
+        # Compute returns (Qvals) backwards
         Qvals = []
-        for t in reversed(range(len(rewards))):
-            Qval = rewards[t] + gamma * values[t + 1]
-            Qvals.insert(0, Qval)
+        G = tf.constant(0.0, dtype=tf.float32)
+        for r in reversed(rewards):
+            G = r + gamma * G
+            Qvals.insert(0, G)
+        Qvals = tf.stack(Qvals)
+        # Stack states, actions
+        states_t = tf.stack(states, axis=0)
+        actions_t = tf.cast(tf.stack(actions), tf.int32)
+    
+        with tf.GradientTape() as tape_c:
+            V = tf.squeeze(critic(states_t), axis=1)           # [T]
+            critic_loss = tf.reduce_mean(tf.square(Qvals - V)) # MSE(V, return)
+        grads_c = tape_c.gradient(critic_loss, critic.trainable_variables)
+        grads_c = [tf.clip_by_norm(g, 0.5) if g is not None else None for g in grads_c]
+        optimizer_critic.apply_gradients(zip(grads_c, critic.trainable_variables))
+        # Advantage (stop-grad so actor doesn’t update critic)
+        advantage = tf.stop_gradient(Qvals - V)
+        with tf.GradientTape() as tape_a:
+            pi = actor(states_t)                                # probs [T, n_actions]
+            action_logp = tf.math.log(tf.gather(pi, actions_t, batch_dims=1) + 1e-8)
+            entropy = -tf.reduce_mean(tf.reduce_sum(pi * tf.math.log(pi + 1e-8), axis=1))
+            actor_loss = -tf.reduce_mean(action_logp * advantage) - 0.01 * entropy  # 0.01 is typical
+        grads_a = tape_a.gradient(actor_loss, actor.trainable_variables)
+        grads_a = [tf.clip_by_norm(g, 0.5) if g is not None else None for g in grads_a]
 
-        values = tf.convert_to_tensor(values[:-1], dtype=tf.float32)
-        Qvals = tf.convert_to_tensor(Qvals, dtype=tf.float32)
-        log_probs = tf.convert_to_tensor(log_probs, dtype=tf.float32)
-
-        advantage = Qvals - values
-
-        with tf.GradientTape() as tape1, tf.GradientTape() as tape2:
-            actor_loss = -tf.reduce_mean(log_probs * advantage)
-            critic_pred = critic(tf.convert_to_tensor([state], dtype=tf.float32))
-            critic_loss = tf.reduce_mean(tf.square(advantage))
-
-        grads1 = tape1.gradient(actor_loss, actor.trainable_variables)
-        grads2 = tape2.gradient(critic_loss, critic.trainable_variables)
-
-        if all(g is None for g in grads1 + grads2):
-            continue
-
-        optimizer_actor.apply_gradients(zip(grads1, actor.trainable_variables))
-        optimizer_critic.apply_gradients(zip(grads2, critic.trainable_variables))
+        optimizer_actor.apply_gradients(zip(grads_a, actor.trainable_variables))
+        
+        ep_reward = float(tf.reduce_sum(tf.stack(rewards)))
+        if ep_reward > best_reward:
+            best_reward = ep_reward
+            # reconstruct best_path from recorded actions
+            best_path = [map_a2p[int(a.numpy())] for a in actions]
 
     return best_path, best_reward
 
-def evaluate_a2c(df_poi_it, df_crowding, df_poi_time_travel, df_weather, group_data):
+def evaluate_a2c(df_poi_it, df_crowding, df_poi_time_travel, df_weather, group_data,popular_top3_ids=None):
+    # 1) Build env + models
     env = poi_env(df_poi_it, df_crowding, df_poi_time_travel)
-    map_from_poi_to_action, _ = neural_poi_map()
+    BASE_STATE = len(env.poi_set) + 2        # [current_poi, elapsed] + one-hots
+    WEATHER_DIM = 2                          # [temp, rain_flag]
 
-    input_dim = len(df_poi_it.id) + 2
-    output_dim = len(df_poi_it.id)
+    input_dim = BASE_STATE + WEATHER_DIM     # == len(df_poi_it.id)+4 in your case
+    output_dim = len(env.poi_set)
     actor = Actor(input_dim, output_dim)
     critic = Critic(input_dim)
     optimizer_actor = optimizers.Adam(learning_rate=1e-3)
@@ -118,16 +133,35 @@ def evaluate_a2c(df_poi_it, df_crowding, df_poi_time_travel, df_weather, group_d
 
     poi_start = group_data['poi'].iloc[0]
     date_input = datetime.strptime(group_data['data_visita'].iloc[0], '%Y-%m-%d')
+    
+    # Weather
+    temp, rain = get_weather(date_input, df_weather)
     first_visit_time = datetime.strptime(group_data['ora_visita'].iloc[0], '%H:%M:%S')
     last_visit_time = datetime.strptime(group_data['ora_visita'].iloc[-1], '%H:%M:%S')
     last_poi = group_data['poi'].iloc[-1]
-    time_input = (last_visit_time + timedelta(minutes=env.poi_time_visit[last_poi])).hour - first_visit_time.hour
+    mask = df_poi_it['id'].astype(str) == str(last_poi)
+    last_poi_visit_mins = int(df_poi_it.loc[mask, 'Time_Visit'].iloc[0]) if mask.any() else 0
+    hours = (last_visit_time + timedelta(minutes=last_poi_visit_mins)).hour - first_visit_time.hour
+    time_input = int(max(0, hours))
+    # 3) Train A2C and get best path/reward
 
-    best_path, best_reward = train_a2c(env, actor, critic, optimizer_actor, optimizer_critic, poi_start, time_input, date_input)
-
-    total_time_visit, total_time_distance, total_time_crowd, time_left = env.time_stats()
-    popular_poi = df_poi_it.sort_values(by='Time_Visit', ascending=False)['id'].values[:3]
-    popular_poi_visited = len(set(best_path) & set(popular_poi))
+    best_path, best_reward = train_a2c(env, actor, critic, optimizer_actor, optimizer_critic, poi_start, time_input, date_input,temp=temp, rain=rain, episodes=10)
+    # 4) Recompute stats ON the best_path (fresh env + replay)
+    env_eval = poi_env(df_poi_it, df_crowding, df_poi_time_travel)
+    env_eval.reset(poi_start, timedelta(hours=time_input), date_input)
+    for a in best_path:
+        _ , _ , _ = env_eval.step(a)
+    total_time_visit, total_time_distance, total_time_crowd, time_left = env_eval.time_stats()
+    
+    # 5) Popular POI visited — keep consistent with your global metric
+    if popular_top3_ids is not None:
+        popular_poi = list(popular_top3_ids)
+    elif 'popularity' in df_poi_it.columns:  
+        popular_poi = df_poi_it.sort_values('popularity', ascending=False)['id'].values[:3]
+    else:
+        # fallback (runs even without popularity table, but consider passing popular_top3_ids from main)
+        popular_poi = df_poi_it.sort_values(by='Time_Visit', ascending=False)['id'].values[:3]
+    popular_poi_visited = len(set(best_path) & set(popular_poi))  
 
     return {
         'itinerary': best_path,
@@ -137,5 +171,7 @@ def evaluate_a2c(df_poi_it, df_crowding, df_poi_time_travel, df_weather, group_d
         'time_crowd': total_time_crowd,
         'time_left': time_left,
         'popular_poi_visited': popular_poi_visited,
-        'poi_len': len(best_path)
+        'poi_len': len(best_path),
+        'temp': temp,
+        'rain': rain
     }

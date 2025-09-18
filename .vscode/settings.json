@@ -1,0 +1,9 @@
+
+ {
+  "python.defaultInterpreterPath": "C:/Users/Dell/AppData/Local/Programs/Python/Python312/python.exe",
+  "python.analysis.extraPaths": [
+    "C:/Users/Dell/AppData/Local/Programs/Python/Python312/Lib/site-packages",
+    "C:/Users/Dell/AppData/Roaming/Python/Python312/site-packages"
+  ]
+}
+
